@@ -138,6 +138,9 @@ if ($comfyDir) { $env:COMFYUI_DIR = $comfyDir }
 
 $house = "Product photo of a single {0}. The whole object fully in frame and centered, straight-on side view at eye level, standing upright on the ground, plain light grey studio background, soft even lighting, nothing else in the picture"
 $conceptWording = "Turn this drawing into a {0}. Keep the drawing's shape, pose and proportions. The whole object fully in frame and centered, plain light grey studio background, soft even lighting"
+## "Make 3 views": a front picture first, then the same prop turned round (the front picture is the reference).
+$viewFront = "Product photo of a single {0}. Seen from the front, straight-on at eye level. The whole object fully in frame and centered, standing upright on the ground, plain light grey studio background, soft even lighting, nothing else in the picture"
+$viewTurn = "The exact same object as in the reference picture ({0}), now seen from {1}. Keep its shape, size, proportions, materials and colours exactly the same; only the camera moves around it. The whole object fully in frame and centered, standing upright on the ground, plain light grey studio background, soft even lighting, nothing else in the picture"
 
 # ---------- Jobs (one at a time) ----------
 $script:jobs = New-Object System.Collections.ArrayList
@@ -148,6 +151,7 @@ function Add-Job($title, $file, [string[]]$arguments, $then3d) {
 	$job = [pscustomobject]@{
 		id = $script:nextId; title = $title; file = $file; arguments = $arguments; then3d = $then3d
 		status = "waiting"; log = (Join-Path $jobLogs "job_$(Get-Date -Format yyyyMMdd_HHmmss)_$($script:nextId).txt"); process = $null
+		needs = $null; fillRefs = $null  # used by "Make 3 views"
 	}
 	$script:nextId++
 	[void]$script:jobs.Add($job)
@@ -165,14 +169,26 @@ function Start-NextJob {
 				Where-Object { $_.Name -notlike "*_preview.png" } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 			if ($pic) { Add-3DJob $done.then3d.name $pic.FullName $done.then3d.trellis }
 		}
+		if ($done.status -eq "done" -and $done.fillRefs) {
+			# "Make 3 views" finished: put the views in the reference squares.
+			for ($s = 0; $s -lt 3; $s++) { if (Test-Path $done.fillRefs[$s]) { Set-Ref $s $done.fillRefs[$s] } }
+			$lblErr.ForeColor = "ForestGreen"
+			$lblErr.Text = "The 3 views are in the reference squares: press Start to make pictures guided by them."
+		}
 		if ($done.status -eq "done" -and $done.file -eq "make_3d.ps1" -and $blender) {
 			$name = $done.arguments[1]
 			$glb = Join-Path $gen "$name\${name}_3d.glb"
 			Add-Job "Preview $name" "blender" @("-b", "--python", (Join-Path $here "render_preview.py"), "--", $glb, ($glb -replace '\.glb$', '_preview.png')) $null
 		}
 	}
-	$next = $script:jobs | Where-Object { $_.status -eq "waiting" } | Select-Object -First 1
-	if (-not $next) { return }
+	# A job that needs an earlier job's picture (the 3 views) is dropped if that job didn't work.
+	do {
+		$next = $script:jobs | Where-Object { $_.status -eq "waiting" } | Select-Object -First 1
+		if (-not $next) { return }
+		$needed = if ($next.needs) { $script:jobs | Where-Object { $_.id -eq $next.needs } }
+		$skip = $needed -and $needed.status -in "failed", "cancelled"
+		if ($skip) { $next.status = "cancelled" }
+	} while ($skip)
 	if ($next.file -eq "blender") {
 		$exe = $blender; $argList = ($next.arguments | ForEach-Object { "`"$_`"" }) -join " "
 		$next.process = Start-Process $exe -ArgumentList $argList -WindowStyle Hidden -PassThru -RedirectStandardOutput $next.log
@@ -289,13 +305,36 @@ $txtName = New-Control TextBox @{ Left = 220; Top = 124; Width = 250 }
 $txtHouse = New-Control CheckBox @{ Text = "Add the prop wording (plain background, whole object, side view)"; Left = 6; Top = 156; AutoSize = $true; Checked = $true }
 $tText.Controls.AddRange(@($txtPrompt, $txtName, $txtHouse))
 
-## Up to 3 reference pictures (optional): photos or pictures of what the prop
-## should look like. Click a square (or drag a picture onto it, or use
+## Up to 3 reference pictures (optional): pictures you already have of what the
+## prop should look like. Click a square (or drag a picture onto it, or use
 ## "Use as reference" on a big gallery picture). Only FLUX.2 klein can use them.
+## They are not re-rolls: the AI draws new pictures that copy their look.
+## "Make 3 views" fills the squares with the front, side and back of one prop.
 $script:refPaths = @($null, $null, $null)
 $refTitle = New-Control Label @{ Text = "Reference pictures (optional, up to 3):"; AutoSize = $true; Top = 6 }
-$refHint = New-Control Label @{ Text = "Click a square to choose a picture`n(or drag one onto it). Uses FLUX.2 klein."; AutoSize = $true; Top = 134; ForeColor = "Gray" }
-$tText.Controls.AddRange(@($refTitle, $refHint))
+$refHelp = New-Control LinkLabel @{ Text = "What do these do?"; AutoSize = $true; Top = 166 }
+$btnViews = New-Control Button @{ Text = "Make 3 views (front, side, back)"; Top = 132; Width = 240; Height = 28 }
+$refHelpText = @"
+Reference pictures are pictures you ALREADY HAVE: a photo, a drawing, or a picture from the gallery below. Click a square to choose one, drag one onto it, or open a gallery picture big and press "Use as reference picture".
+
+When you press Start, the picture AI (always FLUX.2 klein) draws NEW pictures that copy their shape, materials and details. It does not change or re-roll the pictures in the squares.
+
+- 1 picture: the AI follows it closely.
+- 2 or 3 pictures: they should all show the SAME prop, for example its front, side and back. Different props in the squares get blended into one.
+- "Pictures: 4" under the tabs is the number of tries. Each try uses a new random seed (a re-roll); the squares stay the same for every try.
+
+"Make 3 views" makes the 3 squares for you from what you typed:
+1. a front picture of the prop (using any pictures already in the squares as a guide),
+2. the AI shows that same prop from the side,
+3. and from the back.
+The 3 pictures go into a "<name>_views" folder in the gallery and into the squares (about 2 to 3 minutes). Then press Start to make the final pictures guided by all 3, or double-click one of the views in the gallery to use it for 3D straight away.
+
+The 3D step always uses ONE picture. The views help the picture AI keep the prop the same all the way round, and let you check its back before spending 10 minutes on 3D.
+"@
+$refHelp.Add_LinkClicked({ [void][Windows.Forms.MessageBox]::Show($refHelpText, "Reference pictures and 3 views") })
+$tips = New-Object Windows.Forms.ToolTip
+$tips.SetToolTip($btnViews, "Makes a front picture of what you typed, then the same prop from the side and back,`nand puts all 3 in the reference squares. Uses FLUX.2 klein.")
+$tText.Controls.AddRange(@($refTitle, $refHelp, $btnViews))
 $refBoxes = @(); $refClears = @()
 function Set-Ref($slot, $path) {
 	$script:refPaths[$slot] = $path
@@ -333,7 +372,7 @@ $tText.Add_Resize({
 	$w = $tText.ClientSize.Width
 	$refLeft = $w - 3 * 82 - 4
 	for ($s = 0; $s -lt 3; $s++) { $refBoxes[$s].Left = $refLeft + $s * 82; $refClears[$s].Left = $refLeft + $s * 82 }
-	$refTitle.Left = $refLeft; $refHint.Left = $refLeft
+	$refTitle.Left = $refLeft; $refHelp.Left = $refLeft; $btnViews.Left = $refLeft; $btnViews.Width = 3 * 82 - 6
 	$txtPrompt.Width = [Math]::Max(150, $refLeft - 232)
 })
 function Get-AutoName($text) {
@@ -399,8 +438,11 @@ $opt.Controls.Add($numCount)
 $chk3d = New-Control CheckBox @{ Text = "Then make a 3D model (~10 min)"; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding 10, 4, 0, 0) }
 $chkTrellis = New-Control CheckBox @{ Text = "Use TRELLIS.2 for 3D (default Pixal3D)"; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding 10, 4, 0, 0) }
 $btnStart = New-Control Button @{ Text = "Start"; Width = 100; Height = 30; Font = (New-Object Drawing.Font("Segoe UI", [single]10, [Drawing.FontStyle]::Bold)) }
-$lblErr = New-Control Label @{ AutoSize = $true; ForeColor = "Firebrick"; Margin = (New-Object Windows.Forms.Padding 10, 8, 0, 0) }
-$opt.Controls.AddRange(@($chk3d, $chkTrellis, $btnStart, $lblErr))
+$btnReview = New-Control Button @{ Text = "Review 3D models (web page)"; Width = 200; Height = 30; Margin = (New-Object Windows.Forms.Padding 10, 3, 3, 3) }
+$lblErr = New-Control Label @{ AutoSize = $true; ForeColor = "Firebrick"; Margin = (New-Object Windows.Forms.Padding 10, 2, 0, 0); MaximumSize = (New-Object Drawing.Size 430, 0) }
+$opt.Controls.AddRange(@($chk3d, $chkTrellis, $btnStart, $btnReview, $lblErr))
+$opt.Height = 82  # room for a message of two lines next to the buttons
+$tips.SetToolTip($btnReview, "Opens Prop Review in your web browser: spin each 3D model around,`nmark it Keep / Maybe / Reject, star the best picture and write a note.")
 $top.Panel1.Controls.Add($opt)
 function Update-ModelBox {
 	# Drawings and reference pictures only work with FLUX.2 klein; Picture -> 3D makes no pictures.
@@ -533,7 +575,7 @@ $gallery.Add_DoubleClick({
 # ---------- Start button ----------
 function Test-Name($n) { return $n -match '^[a-z0-9_]+$' }
 $btnStart.Add_Click({
-	$lblErr.Text = ""
+	$lblErr.Text = ""; $lblErr.ForeColor = "Firebrick"
 	$model = [string]$cmbModel.SelectedItem; $count = [string]$numCount.Value
 	$then = { param($n) if ($chk3d.Checked) { @{ name = $n; trellis = $chkTrellis.Checked } } else { $null } }
 	# Check the model files are downloaded before anything starts.
@@ -587,6 +629,66 @@ $btnStart.Add_Click({
 	Update-Jobs
 })
 
+## "Make 3 views": 3 jobs in a row, all FLUX.2 klein, into generated\<name>_views\.
+## The seeds are picked here, so the file names are known before the pictures exist:
+## the side and back jobs use the front picture as their reference, and when the
+## back job is done all 3 go into the reference squares.
+$btnViews.Add_Click({
+	$lblErr.Text = ""; $lblErr.ForeColor = "Firebrick"
+	$what = ($txtPrompt.Text -replace '\s+', ' ').Trim().TrimEnd(".")
+	$n = $txtName.Text.Trim()
+	if (-not $what) { $lblErr.Text = "Say what the prop is first (the box on the left)."; return }
+	if (-not (Test-Name $n)) { $lblErr.Text = "Name: small letters, numbers and _ only."; return }
+	if (@(Get-MissingFiles @("flux2_klein")).Count -gt 0) {
+		$lblErr.Text = "Missing model file(s): nothing was started."
+		Show-MissingModels @("flux2_klein") "Making 3 views needs FLUX.2 klein, and some of its files aren't downloaded."
+		return
+	}
+	$v = "${n}_views"; $i = 2
+	while (Test-Path (Join-Path $gen $v)) { $v = "${n}_views_$i"; $i++ }
+	$rnd = New-Object Random
+	$seeds = @($rnd.Next(), $rnd.Next(), $rnd.Next())
+	$pics = @($seeds | ForEach-Object { Join-Path $gen "$v\${v}_$_.png" })
+	$a = @("-Model", "flux2_klein", "-Name", $v, "-Prompt", ($viewFront -f $what), "-Count", "1", "-Seed", [string]$seeds[0])
+	$refs = @(Get-Refs)
+	if ($refs.Count -gt 0) { $a[5] = ($viewFront -f $what) + ". Use the reference pictures as a guide for the object's shape, materials and details"; $a += @("-Reference", ($refs -join "|")) }
+	Add-Job "3 views $n (front)" "generate_image.ps1" $a $null
+	$front = $script:jobs[$script:jobs.Count - 1]
+	Add-Job "3 views $n (side)" "generate_image.ps1" @("-Model", "flux2_klein", "-Name", $v, "-Prompt", ($viewTurn -f $what, "the side (turned a quarter of the way round)"), "-Count", "1", "-Seed", [string]$seeds[1], "-Reference", $pics[0]) $null
+	$script:jobs[$script:jobs.Count - 1].needs = $front.id
+	Add-Job "3 views $n (back)" "generate_image.ps1" @("-Model", "flux2_klein", "-Name", $v, "-Prompt", ($viewTurn -f $what, "the back (turned half way round)"), "-Count", "1", "-Seed", [string]$seeds[2], "-Reference", $pics[0]) $null
+	$script:jobs[$script:jobs.Count - 1].needs = $front.id
+	$script:jobs[$script:jobs.Count - 1].fillRefs = $pics
+	Start-NextJob
+	Update-Jobs
+})
+
+## "Review 3D models": Prop Review is a web page (the 3D viewer needs a web browser).
+## review_models.ps1 runs it as a tiny web server on this PC only, in a hidden window;
+## Prop Maker starts it when needed, opens the page, and stops it when Prop Maker closes.
+$reviewPort = 8766
+$reviewScript = Join-Path $here "review_models.ps1"
+$script:reviewProc = $null
+function Test-Review {
+	try { Invoke-WebRequest "http://localhost:$reviewPort/api/picks" -UseBasicParsing -TimeoutSec 2 | Out-Null; return $true } catch { return $false }
+}
+$btnReview.Add_Click({
+	if (-not (Test-Review)) {
+		$form.Cursor = "WaitCursor"
+		$script:reviewProc = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$reviewScript`" -Port $reviewPort -NoBrowser"
+		$ok = $false
+		for ($i = 0; $i -lt 25 -and -not $ok; $i++) { Start-Sleep -Milliseconds 400; $ok = Test-Review }
+		$form.Cursor = "Default"
+		if (-not $ok) {
+			try { $script:reviewProc.Kill() } catch {}
+			$script:reviewProc = $null
+			[void][Windows.Forms.MessageBox]::Show("Prop Review didn't start (is another program using port $reviewPort?).", "Prop Maker")
+			return
+		}
+	}
+	Start-Process "http://localhost:$reviewPort/"
+})
+
 function Update-Jobs {
 	$jobsList.BeginUpdate()
 	$jobsList.Items.Clear()
@@ -625,5 +727,7 @@ $form.Add_FormClosing({
 		$answer = [Windows.Forms.MessageBox]::Show("Jobs are still going. Close anyway? (The running job finishes; waiting jobs are dropped.)", "Prop Maker", "YesNo")
 		if ($answer -ne "Yes") { $_.Cancel = $true }
 	}
+	# Stop the Prop Review web server if Prop Maker started it.
+	if (-not $_.Cancel -and $script:reviewProc -and -not $script:reviewProc.HasExited) { try { $script:reviewProc.Kill() } catch {} }
 })
 [void]$form.ShowDialog()

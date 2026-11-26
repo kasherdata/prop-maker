@@ -14,7 +14,11 @@ Everything runs **on your own PC** with free local AI models through
 
 - **Type a prompt**: describe a prop, get pictures (and a 3D model if you tick
   "Then make a 3D model"). Optionally add **up to 3 reference pictures** (photos or
-  pictures of what it should look like) as a guide for shape, materials and details.
+  pictures of what it should look like) as a guide for shape, materials and details,
+  or press **Make 3 views** to have the AI make a front, side and back picture of your prop
+  and put them in those squares (see "Reference pictures and 3 views" below).
+- **Review 3D models**: opens **Prop Review** in your web browser. Spin each model round,
+  see all its pictures, mark it Keep / Maybe / Reject, star the best picture, write a note.
 - **From my list**: tick several props from `my_props.txt` and make them all in one go.
 - **From my drawing**: start from your own sketch; the AI keeps its shape.
 - **Picture -> 3D**: pick any picture (one you made or one from the gallery) and make a 3D model of it.
@@ -148,6 +152,47 @@ for example to `C:\AI\PropMaker`. Or, if you use Git:
 Your files are in `generated\<name>\`: the pictures (`.png`), the model
 (`<name>_3d.glb`) and a notes file.
 
+## Reference pictures and 3 views
+
+The three squares on the **Type a prompt** tab are for pictures you **already have**: a
+photo, a drawing, or a picture from the gallery (open it big and press **Use as reference
+picture**). When you press **Start**, FLUX.2 klein draws **new** pictures that copy their
+shape, materials and details. The squares are not re-rolls: they stay the same for every
+picture. The **Pictures** number is how many tries you get, each with a new random seed.
+
+- 1 picture: the AI follows it closely.
+- 2 or 3 pictures: they should all show the **same** prop (for example its front, side
+  and back). Different props in the squares get blended into one.
+
+**Make 3 views (front, side, back)** fills the squares for you from what you typed. It
+queues 3 jobs (about 2 to 3 minutes in all): a front picture of the prop (guided by any
+pictures already in the squares), then FLUX.2 klein is asked to show that same prop from
+the side, and from the back, using the front picture as its reference. The pictures go to
+`generated\<name>_views\` and into the squares. Then press **Start** for the final
+pictures, or double-click one of the views in the gallery to use it for 3D directly.
+If the front picture fails, the side and back jobs are cancelled.
+
+The 3D step always uses **one** picture. The views help the picture AI keep the prop the
+same all the way round, and let you check its back before spending 10 minutes on 3D.
+Press **What do these do?** under the squares for this explanation in the program.
+
+## Prop Review (in your web browser)
+
+Press **Review 3D models (web page)**. Prop Review is a web page because the 3D viewer that
+spins the models round needs a web browser. Prop Maker starts a tiny web server on your PC
+only (`http://localhost:8766/`, `prop_maker\review_models.ps1`, in a hidden window) and opens
+the page. It lists every folder in `generated\` that has a 3D model:
+
+- spin the model with the mouse (Spin, Reset view and Light buttons in the corner),
+- see all its pictures; the one the 3D model was made from is tagged,
+- **Keep / Maybe / Reject** (keys K, M, R; arrow keys move to the next model),
+- click a picture and press **Best picture** to star it, and write a note.
+
+Your picks are saved to `generated\review_picks.json` and a readable `review_picks.txt`.
+The page loads Google's free 3D viewer (`<model-viewer>`, Apache 2.0) from unpkg.com, so
+it needs an internet connection; nothing else leaves your PC. Press **Stop** on the page, or
+close Prop Maker, to stop the little server.
+
 ## Tips for good 3D models
 
 - One object, whole, centered, on a plain background, nothing touching it.
@@ -197,7 +242,8 @@ The ComfyUI recipes are in `comfy\` (copied from ComfyUI's official templates).
 
 ```
 PropMaker.bat          double-click to start
-prop_maker\            the window (prop_maker.ps1) and the Blender preview script
+prop_maker\            the window (prop_maker.ps1), the Blender preview script, and
+                       Prop Review (review_models.ps1 + review.html)
 generate_image.ps1     makes pictures through ComfyUI
 make_3d.ps1            makes a 3D model through ComfyUI
 comfy\                 the ComfyUI recipes, and the AMD fix (amd_rocm_fix)
@@ -209,6 +255,10 @@ generated\             your pictures and models (made on first use)
 
 - **Yellow bar or "Missing model file(s)"**: click the bar; download the files it lists
   (step 3) into the folders it shows, then close and reopen Prop Maker.
+- **Prop Review says it didn't start**: another program is using port 8766. Close it, or
+  start the review yourself on another port:
+  `powershell -NoProfile -ExecutionPolicy Bypass -File .\prop_maker\review_models.ps1 -Port 8767`
+- **Prop Review shows no 3D model**: the page needs the internet to load its 3D viewer.
 - **A job says "failed"**: double-click it to read its log. Also look at ComfyUI's window
   (in the taskbar) for a red error.
 - **3D models with scrambled colors or holes on an AMD RX 9000 card**: the AMD fix isn't
