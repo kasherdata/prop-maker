@@ -13,7 +13,8 @@ Everything runs **on your own PC** with free local AI models through
 ## What it can do
 
 - **Type a prompt**: describe a prop, get pictures (and a 3D model if you tick
-  "Then make a 3D model").
+  "Then make a 3D model"). Optionally add **up to 3 reference pictures** (photos or
+  pictures of what it should look like) as a guide for shape, materials and details.
 - **From my list**: tick several props from `my_props.txt` and make them all in one go.
 - **From my drawing**: start from your own sketch; the AI keeps its shape.
 - **Picture -> 3D**: pick any picture (one you made or one from the gallery) and make a 3D model of it.
@@ -85,7 +86,8 @@ Click a file name to download it (from Hugging Face, no account needed).
 | [trellis_2_texture_vae_bf16.safetensors](https://huggingface.co/Comfy-Org/Pixal3D/resolve/main/vae/trellis_2_texture_vae_bf16.safetensors) | 0.9 GB | `vae` |
 
 **Picture models: download at least one.** Pick it in Prop Maker's "Picture AI" box.
-FLUX.2 klein is the default and the only one that works with "From my drawing".
+FLUX.2 klein is the default and the only one that works with "From my drawing" and with
+reference pictures.
 
 **FLUX.2 klein 4B** (`flux2_klein`, about 15 GB): fastest, follows instructions best.
 
@@ -113,7 +115,9 @@ FLUX.2 klein is the default and the only one that works with "From my drawing".
 | [qwen_3_4b.safetensors](https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors) (both; same file as FLUX.2 klein's) | 7.5 GB | `text_encoders` |
 | [ae.safetensors](https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors) (both) | 0.3 GB | `vae` |
 
-Prop Maker checks these files before each job and tells you which one is missing.
+Prop Maker checks these files when it opens and before each job. If one is missing, a
+yellow bar at the top of its window says so, and a window lists each missing file with a
+**Download** link and the folder it goes in.
 
 ### 4. Get Prop Maker
 Download this project (the green **Code** button, then **Download ZIP**) and unpack it,
@@ -133,6 +137,8 @@ for example to `C:\AI\PropMaker`. Or, if you use Git:
 6. Press **Start**. Prop Maker starts ComfyUI by itself (in a small minimized window; the
    first start takes a minute). Watch the **Jobs** list on the right; double-click a job to
    see its log.
+   Optional: click one of the three **Reference pictures** squares (or drag a picture onto
+   it) to guide the look. This uses FLUX.2 klein whatever the Picture AI box says.
 7. Pictures appear in the **gallery** at the bottom, then the 3D model (marked "3D").
    The 3D model is made from the newest picture. To use a different one, double-click it,
    press **Use this picture for 3D**, then **Start** on the "Picture -> 3D" tab.
@@ -182,7 +188,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\make_3d.ps1 -Name clay_jar
 ```
 
 `generate_image.ps1` options: `-Width`, `-Height` (multiples of 16), `-Seed`, `-Negative`
-(Z-Image only), `-Reference` (a drawing, FLUX.2 klein only).
+(Z-Image only), `-Reference` (a drawing, or up to 3 reference pictures separated by `|`,
+FLUX.2 klein only).
 `make_3d.ps1` options: `-Trellis2`, `-Triangles` (default 100000), `-TextureSize` (default 2048).
 The ComfyUI recipes are in `comfy\` (copied from ComfyUI's official templates).
 
@@ -200,7 +207,8 @@ generated\             your pictures and models (made on first use)
 
 ## Troubleshooting
 
-- **"Missing model file(s)"**: download the files it lists (step 3) into the right folders.
+- **Yellow bar or "Missing model file(s)"**: click the bar; download the files it lists
+  (step 3) into the folders it shows, then close and reopen Prop Maker.
 - **A job says "failed"**: double-click it to read its log. Also look at ComfyUI's window
   (in the taskbar) for a red error.
 - **3D models with scrambled colors or holes on an AMD RX 9000 card**: the AMD fix isn't

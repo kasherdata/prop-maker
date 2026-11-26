@@ -44,10 +44,95 @@ $modelFiles = @{
 	"3d"          = @("background_removal\birefnet.safetensors", "geometry_estimation\moge_2_vitl_normal_fp16.safetensors", "clip_vision\dino_v3_L_naf_fp32.safetensors",
 		"diffusion_models\pixal3d_int8_convrot.safetensors", "diffusion_models\trellis_2_int8_convrot.safetensors", "vae\trellis_2_shape_vae_bf16.safetensors", "vae\trellis_2_texture_vae_bf16.safetensors")
 }
+## Where to download each file (the same links as README.md, all from Hugging Face, no account).
+$hf = "https://huggingface.co/Comfy-Org"
+$downloadUrl = @{
+	"diffusion_models\flux-2-klein-4b.safetensors"         = "$hf/flux2-klein/resolve/main/split_files/diffusion_models/flux-2-klein-4b.safetensors"
+	"text_encoders\qwen_3_4b.safetensors"                  = "$hf/flux2-klein/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors"
+	"vae\flux2-vae.safetensors"                            = "$hf/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors"
+	"diffusion_models\krea2_turbo_fp8_scaled.safetensors"  = "$hf/Krea-2/resolve/main/diffusion_models/krea2_turbo_fp8_scaled.safetensors"
+	"text_encoders\qwen3vl_4b_fp8_scaled.safetensors"      = "$hf/Krea-2/resolve/main/text_encoders/qwen3vl_4b_fp8_scaled.safetensors"
+	"vae\qwen_image_vae.safetensors"                       = "$hf/Krea-2/resolve/main/vae/qwen_image_vae.safetensors"
+	"diffusion_models\z_image_turbo_bf16.safetensors"      = "$hf/z_image_turbo/resolve/main/split_files/diffusion_models/z_image_turbo_bf16.safetensors"
+	"diffusion_models\z_image_bf16.safetensors"            = "$hf/z_image/resolve/main/split_files/diffusion_models/z_image_bf16.safetensors"
+	"vae\ae.safetensors"                                   = "$hf/z_image_turbo/resolve/main/split_files/vae/ae.safetensors"
+	"background_removal\birefnet.safetensors"              = "$hf/BiRefNet/resolve/main/background_removal/birefnet.safetensors"
+	"geometry_estimation\moge_2_vitl_normal_fp16.safetensors" = "$hf/MoGe/resolve/main/geometry_estimation/moge_2_vitl_normal_fp16.safetensors"
+	"clip_vision\dino_v3_L_naf_fp32.safetensors"           = "$hf/Pixal3D/resolve/main/clip_vision/dino_v3_L_naf_fp32.safetensors"
+	"diffusion_models\pixal3d_int8_convrot.safetensors"    = "$hf/Pixal3D/resolve/main/diffusion_models/pixal3d_int8_convrot.safetensors"
+	"diffusion_models\trellis_2_int8_convrot.safetensors"  = "$hf/TRELLIS.2/resolve/main/diffusion_models/trellis_2_int8_convrot.safetensors"
+	"vae\trellis_2_shape_vae_bf16.safetensors"             = "$hf/Pixal3D/resolve/main/vae/trellis_2_shape_vae_bf16.safetensors"
+	"vae\trellis_2_texture_vae_bf16.safetensors"           = "$hf/Pixal3D/resolve/main/vae/trellis_2_texture_vae_bf16.safetensors"
+}
+$kindNames = @{ flux2_klein = "FLUX.2 klein (pictures)"; krea2_turbo = "Krea-2 Turbo (pictures)"; z_image_turbo = "Z-Image Turbo (pictures)"; z_image = "Z-Image (pictures)"; "3d" = "3D models (Pixal3D / TRELLIS.2)" }
+$readmeUrl = "https://github.com/kasherdata/prop-maker#3-download-the-models"
+
+## Which model files are missing. With a known ComfyUI folder it looks in
+## ComfyUI\models\; with a ComfyUI started by hand it asks the running ComfyUI.
+## With neither (Test-CanCheckModels is false) it can't tell and reports nothing missing.
+function Test-CanCheckModels {
+	if ($comfyDir) { return $true }
+	try { Invoke-RestMethod "http://127.0.0.1:8188/system_stats" -TimeoutSec 3 | Out-Null; return $true } catch { return $false }
+}
 function Get-MissingFiles([string[]]$kinds) {
-	if (-not $comfyDir) { return @() }  # a ComfyUI started by hand may keep its models elsewhere
-	$models = Join-Path $comfyDir "ComfyUI\models"
-	@($kinds | ForEach-Object { $modelFiles[$_] } | Select-Object -Unique | Where-Object { -not (Test-Path (Join-Path $models $_)) })
+	$want = @($kinds | ForEach-Object { $modelFiles[$_] } | Select-Object -Unique)
+	if ($comfyDir) {
+		$models = Join-Path $comfyDir "ComfyUI\models"
+		return @($want | Where-Object { -not (Test-Path (Join-Path $models $_)) })
+	}
+	try {
+		$have = @{}
+		foreach ($folder in @($want | ForEach-Object { ($_ -split '\\')[0] } | Select-Object -Unique)) {
+			$have[$folder] = @(Invoke-RestMethod "http://127.0.0.1:8188/models/$folder" -TimeoutSec 3)
+		}
+		return @($want | Where-Object { $f, $file = $_ -split '\\', 2; $have[$f] -notcontains $file })
+	} catch { return @() }
+}
+
+## A small window listing the missing files: what each is for, which folder it
+## goes in, and a Download link (opens in the web browser).
+function Show-MissingModels([string[]]$kinds, $intro) {
+	$dlg = New-Object Windows.Forms.Form
+	$dlg.Text = "Prop Maker: model files missing"; $dlg.Width = 820; $dlg.Height = 560; $dlg.StartPosition = "CenterScreen"
+	$dlg.Font = New-Object Drawing.Font("Segoe UI", [single]9.5)
+	$panel = New-Object Windows.Forms.FlowLayoutPanel
+	$panel.Dock = "Fill"; $panel.FlowDirection = "TopDown"; $panel.WrapContents = $false; $panel.AutoScroll = $true; $panel.Padding = New-Object Windows.Forms.Padding 10
+	$add = { param($c) [void]$panel.Controls.Add($c) }
+	$head = New-Object Windows.Forms.Label
+	$head.MaximumSize = New-Object Drawing.Size 760, 0; $head.AutoSize = $true
+	$where = if ($comfyDir) { Join-Path $comfyDir "ComfyUI\models" } else { "ComfyUI_windows_portable\ComfyUI\models" }
+	$head.Text = "$intro`n`nDownload each file below (click Download; no account needed) and put it in the folder shown, inside:`n$where`nCreate the folder if it doesn't exist. Then close and reopen Prop Maker. README.md has the full list with sizes and licenses."
+	& $add $head
+	foreach ($k in $kinds) {
+		$miss = @(Get-MissingFiles @($k))
+		if ($miss.Count -eq 0) { continue }
+		$t = New-Object Windows.Forms.Label
+		$t.Text = $kindNames[$k]; $t.AutoSize = $true; $t.Font = New-Object Drawing.Font("Segoe UI", [single]10, [Drawing.FontStyle]::Bold)
+		$t.Margin = New-Object Windows.Forms.Padding 0, 12, 0, 2
+		& $add $t
+		foreach ($m in $miss) {
+			$folder, $file = $m -split '\\', 2
+			$l = New-Object Windows.Forms.LinkLabel
+			$l.AutoSize = $true
+			$l.Text = "$file   ->   models\$folder      Download"
+			$l.LinkArea = New-Object Windows.Forms.LinkArea ($l.Text.Length - 8), 8
+			$l.Tag = $downloadUrl[$m]
+			$l.Add_LinkClicked({ Start-Process $this.Tag })
+			& $add $l
+		}
+	}
+	$bar = New-Object Windows.Forms.FlowLayoutPanel
+	$bar.Dock = "Bottom"; $bar.Height = 44
+	$bOpen = New-Object Windows.Forms.Button; $bOpen.Text = "Open the models folder"; $bOpen.Width = 190; $bOpen.Height = 32
+	$bOpen.Enabled = [bool]$comfyDir
+	$bOpen.Add_Click({ Start-Process explorer.exe (Join-Path $comfyDir "ComfyUI\models") })
+	$bRead = New-Object Windows.Forms.Button; $bRead.Text = "Open the download list (web)"; $bRead.Width = 220; $bRead.Height = 32
+	$bRead.Add_Click({ Start-Process $readmeUrl })
+	$bOk = New-Object Windows.Forms.Button; $bOk.Text = "OK"; $bOk.Width = 90; $bOk.Height = 32; $bOk.DialogResult = "OK"
+	$bar.Controls.AddRange(@($bOpen, $bRead, $bOk))
+	$dlg.AcceptButton = $bOk
+	$dlg.Controls.AddRange(@($panel, $bar))
+	[void]$dlg.ShowDialog()
 }
 if ($comfyDir) { $env:COMFYUI_DIR = $comfyDir }
 
@@ -203,8 +288,54 @@ $tText.Controls.Add((New-Control Label @{ Text = "Name (small letters, numbers, 
 $txtName = New-Control TextBox @{ Left = 220; Top = 124; Width = 250 }
 $txtHouse = New-Control CheckBox @{ Text = "Add the prop wording (plain background, whole object, side view)"; Left = 6; Top = 156; AutoSize = $true; Checked = $true }
 $tText.Controls.AddRange(@($txtPrompt, $txtName, $txtHouse))
-# The prompt box follows the tab's width (anchoring alone stretched it past the edge).
-$tText.Add_Resize({ $txtPrompt.Width = [Math]::Max(200, $tText.ClientSize.Width - 226) })
+
+## Up to 3 reference pictures (optional): photos or pictures of what the prop
+## should look like. Click a square (or drag a picture onto it, or use
+## "Use as reference" on a big gallery picture). Only FLUX.2 klein can use them.
+$script:refPaths = @($null, $null, $null)
+$refTitle = New-Control Label @{ Text = "Reference pictures (optional, up to 3):"; AutoSize = $true; Top = 6 }
+$refHint = New-Control Label @{ Text = "Click a square to choose a picture`n(or drag one onto it). Uses FLUX.2 klein."; AutoSize = $true; Top = 134; ForeColor = "Gray" }
+$tText.Controls.AddRange(@($refTitle, $refHint))
+$refBoxes = @(); $refClears = @()
+function Set-Ref($slot, $path) {
+	$script:refPaths[$slot] = $path
+	$refBoxes[$slot].Image = if ($path) { Read-Image $path } else { $null }
+	$refClears[$slot].Enabled = [bool]$path
+	Update-ModelBox
+}
+function Get-Refs { return @($script:refPaths | Where-Object { $_ }) }
+function Add-Ref($path) {
+	# Fills the first empty square; if all 3 are full, replaces the last one.
+	$slot = [array]::IndexOf($script:refPaths, $null)
+	if ($slot -lt 0) { $slot = 2 }
+	Set-Ref $slot $path
+	$tabs.SelectedTab = $tText
+}
+for ($s = 0; $s -lt 3; $s++) {
+	$box = New-Control PictureBox @{ Top = 26; Width = 76; Height = 76; SizeMode = "Zoom"; BorderStyle = "FixedSingle"; BackColor = "Gainsboro"; Cursor = "Hand"; Tag = $s; AllowDrop = $true }
+	$clr = New-Control Button @{ Text = "Clear"; Top = 104; Width = 76; Height = 26; Tag = $s; Enabled = $false }
+	$box.Add_Click({
+		$dlg = New-Control OpenFileDialog @{ Filter = "Pictures|*.png;*.jpg;*.jpeg;*.webp"; InitialDirectory = [Environment]::GetFolderPath("MyPictures") }
+		if ($dlg.ShowDialog() -eq "OK") { Set-Ref $this.Tag $dlg.FileName }
+	})
+	$box.Add_DragEnter({ if ($_.Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop)) { $_.Effect = "Copy" } })
+	$box.Add_DragDrop({
+		$f = @($_.Data.GetData([Windows.Forms.DataFormats]::FileDrop))[0]
+		if ($f -match '\.(png|jpe?g|webp)$') { Set-Ref $this.Tag $f }
+	})
+	$clr.Add_Click({ Set-Ref $this.Tag $null })
+	$refBoxes += $box; $refClears += $clr
+}
+$tText.Controls.AddRange($refBoxes + $refClears)
+# The prompt box and the reference squares follow the tab's width
+# (anchoring alone stretched the prompt box past the edge).
+$tText.Add_Resize({
+	$w = $tText.ClientSize.Width
+	$refLeft = $w - 3 * 82 - 4
+	for ($s = 0; $s -lt 3; $s++) { $refBoxes[$s].Left = $refLeft + $s * 82; $refClears[$s].Left = $refLeft + $s * 82 }
+	$refTitle.Left = $refLeft; $refHint.Left = $refLeft
+	$txtPrompt.Width = [Math]::Max(150, $refLeft - 232)
+})
 function Get-AutoName($text) {
 	$words = @(($text.ToLower() -replace '[^a-z0-9]+', ' ').Split(" ", [StringSplitOptions]::RemoveEmptyEntries) |
 		Where-Object { $_ -notin "a", "an", "the", "of", "with", "and" } | Select-Object -First 4)
@@ -271,10 +402,55 @@ $btnStart = New-Control Button @{ Text = "Start"; Width = 100; Height = 30; Font
 $lblErr = New-Control Label @{ AutoSize = $true; ForeColor = "Firebrick"; Margin = (New-Object Windows.Forms.Padding 10, 8, 0, 0) }
 $opt.Controls.AddRange(@($chk3d, $chkTrellis, $btnStart, $lblErr))
 $top.Panel1.Controls.Add($opt)
+function Update-ModelBox {
+	# Drawings and reference pictures only work with FLUX.2 klein; Picture -> 3D makes no pictures.
+	if ($tabs.SelectedTab -eq $tText -and (Get-Refs).Count -gt 0) { $cmbModel.SelectedItem = "flux2_klein"; $cmbModel.Enabled = $false }
+	else { $cmbModel.Enabled = $tabs.SelectedTab -ne $tDraw -and $tabs.SelectedTab -ne $t3d }
+}
 $tabs.Add_SelectedIndexChanged({
-	$cmbModel.Enabled = $tabs.SelectedTab -ne $tDraw -and $tabs.SelectedTab -ne $t3d
 	if ($tabs.SelectedTab -eq $tDraw) { $cmbModel.SelectedItem = "flux2_klein" }
+	Update-ModelBox
 })
+# Picking a picture AI whose files aren't downloaded says so right away.
+$cmbModel.Add_SelectedIndexChanged({
+	$m = @(Get-MissingFiles @([string]$cmbModel.SelectedItem))
+	$lblErr.Text = if ($m.Count -gt 0) { "$($kindNames[[string]$cmbModel.SelectedItem]) isn't downloaded yet (see the yellow bar)." } else { "" }
+})
+
+## Yellow bar at the top of the window when model files are missing.
+## Clicking it opens the list of files with download links.
+$banner = New-Control Label @{ Dock = "Top"; Height = 30; BackColor = "Khaki"; ForeColor = "Black"; Visible = $false; Cursor = "Hand"; TextAlign = "MiddleLeft"; Padding = (New-Object Windows.Forms.Padding 8, 0, 0, 0); Font = (New-Object Drawing.Font("Segoe UI", [single]9.5, [Drawing.FontStyle]::Bold)) }
+$form.Controls.Add($banner)
+$split.BringToFront()  # the window's main area fills what the bar leaves
+$allKinds = @("flux2_klein", "krea2_turbo", "z_image_turbo", "z_image", "3d")
+$banner.Add_Click({ Show-MissingModels $allKinds "Some model files Prop Maker uses aren't in ComfyUI's models folder yet." })
+function Test-Models([bool]$popup) {
+	$missingKinds = @($allKinds | Where-Object { @(Get-MissingFiles @($_)).Count -gt 0 })
+	if (-not (Test-CanCheckModels)) {
+		# No ComfyUI folder and no ComfyUI running: nothing to check against.
+		$banner.Text = "  Can't check the model files: Prop Maker doesn't know where ComfyUI is. Start ComfyUI, or delete comfyui_folder.txt and reopen Prop Maker to pick its folder."
+		$banner.Visible = $true; return
+	}
+	$pictureKinds = @("flux2_klein", "krea2_turbo", "z_image_turbo", "z_image")
+	$noPictures = @($pictureKinds | Where-Object { $_ -notin $missingKinds }).Count -eq 0
+	$parts = @()
+	if ($noPictures) { $parts += "no picture AI (download at least FLUX.2 klein)" }
+	elseif ("flux2_klein" -in $missingKinds) { $parts += "FLUX.2 klein (needed for drawings and reference pictures)" }
+	if ("3d" -in $missingKinds) { $parts += "the 3D models (needed for any 3D)" }
+	$optional = @($missingKinds | Where-Object { $_ -in "krea2_turbo", "z_image_turbo", "z_image" })
+	if ($parts.Count -gt 0) {
+		$banner.Text = "  Missing model files: " + ($parts -join "; ") + ".  Click here to see what to download and where."
+		$banner.BackColor = "Khaki"; $banner.Visible = $true
+		if ($popup) {
+			$need = @("flux2_klein", "3d") | Where-Object { $_ -in $missingKinds }
+			Show-MissingModels $need ("Prop Maker can't do everything yet. Missing: " + ($parts -join "; ") + ".")
+		}
+	} elseif ($optional.Count -gt 0) {
+		$banner.Text = "  Optional picture AIs not downloaded: " + (($optional | ForEach-Object { $kindNames[$_] -replace ' \(pictures\)', '' }) -join ", ") + ". Click here for the links."
+		$banner.BackColor = "LightYellow"; $banner.Visible = $true
+	} else { $banner.Visible = $false }
+	if (-not $blender) { $lblErr.Text = "Blender not found: no preview pictures for 3D models (optional, free from blender.org)." }
+}
 
 # Right top: jobs.
 $jobsList = New-Control ListView @{ Dock = "Fill"; View = "Details"; FullRowSelect = $true }
@@ -332,10 +508,12 @@ function Show-Big($path) {
 	$bar = New-Control FlowLayoutPanel @{ Dock = "Bottom"; Height = 40 }
 	$use = New-Control Button @{ Text = "Use this picture for 3D"; Width = 180; Height = 30 }
 	$use.Add_Click({ Set-Picked $script:bigPath; $script:bigForm.Close() })
+	$useRef = New-Control Button @{ Text = "Use as reference picture"; Width = 190; Height = 30 }
+	$useRef.Add_Click({ Add-Ref $script:bigPath; $script:bigForm.Close() })
 	$close = New-Control Button @{ Text = "Close"; Width = 90; Height = 30 }
 	$close.Add_Click({ $script:bigForm.Close() })
 	$v.Add_KeyDown({ if ($_.KeyCode -eq "Escape") { $script:bigForm.Close() } })
-	$bar.Controls.AddRange(@($use, $close))
+	$bar.Controls.AddRange(@($use, $useRef, $close))
 	$v.Controls.AddRange(@($pb, $bar))
 	[void]$v.ShowDialog($form)
 }
@@ -360,12 +538,13 @@ $btnStart.Add_Click({
 	$then = { param($n) if ($chk3d.Checked) { @{ name = $n; trellis = $chkTrellis.Checked } } else { $null } }
 	# Check the model files are downloaded before anything starts.
 	$kinds = @()
-	if ($tabs.SelectedTab -eq $tDraw) { $kinds += "flux2_klein" } elseif ($tabs.SelectedTab -ne $t3d) { $kinds += $model }
+	if ($tabs.SelectedTab -eq $tDraw -or ($tabs.SelectedTab -eq $tText -and (Get-Refs).Count -gt 0)) { $kinds += "flux2_klein" }
+	elseif ($tabs.SelectedTab -ne $t3d) { $kinds += $model }
 	if ($chk3d.Checked -or $tabs.SelectedTab -eq $t3d) { $kinds += "3d" }
-	$missing = Get-MissingFiles $kinds
+	$missing = @(Get-MissingFiles $kinds)
 	if ($missing.Count -gt 0) {
-		$lblErr.Text = "Missing model file(s), see README.md:"
-		[void][Windows.Forms.MessageBox]::Show("These files aren't in ComfyUI's models folder yet:`n`n" + ($missing -join "`n") + "`n`nREADME.md says where to download each one.", "Prop Maker")
+		$lblErr.Text = "Missing model file(s): nothing was started."
+		Show-MissingModels $kinds "This job can't start yet: some model files it needs aren't downloaded."
 		return
 	}
 	switch ($tabs.SelectedIndex) {
@@ -381,7 +560,14 @@ $btnStart.Add_Click({
 			if (-not (Test-Name $n)) { $lblErr.Text = "Name: small letters, numbers and _ only."; return }
 			if (-not $p) { $lblErr.Text = "Say what it is."; return }
 			if ($txtHouse.Checked) { $p = $house -f $p }
-			Add-Job "Pictures $n" "generate_image.ps1" @("-Model", $model, "-Name", $n, "-Prompt", $p, "-Count", $count) (& $then $n)
+			$refs = @(Get-Refs)
+			$a = @("-Model", $model, "-Name", $n, "-Prompt", $p, "-Count", $count)
+			if ($refs.Count -gt 0) {
+				# Reference pictures: FLUX.2 klein only; the paths go to the script joined by |.
+				$p = $p.TrimEnd(".") + ". Use the reference pictures as a guide for the object's shape, materials and details"
+				$a = @("-Model", "flux2_klein", "-Name", $n, "-Prompt", $p, "-Count", $count, "-Reference", ($refs -join "|"))
+			}
+			Add-Job "Pictures $n" "generate_image.ps1" $a (& $then $n)
 		}
 		2 {
 			$n = $drawName.Text.Trim(); $p = $drawPrompt.Text.Trim()
@@ -422,6 +608,10 @@ $timer.Add_Tick({
 $form.Add_Shown({
 	$split.SplitterDistance = 330
 	$top.SplitterDistance = [Math]::Max(300, $top.Width - 460)
+	# The tabs fill the left side (they were made before the window had its size).
+	$tabs.Width = $top.Panel1.ClientSize.Width - 16; $opt.Width = $tabs.Width
+	# Warn about model files that aren't downloaded yet (a window if a needed one is missing).
+	Test-Models $true
 	# 3D models made before the Prop Maker existed get a preview picture too.
 	if ($blender) {
 		Get-ChildItem $gen -Recurse -Filter "*.glb" | Where-Object { -not (Test-Path ($_.FullName -replace '\.glb$', '_preview.png')) } | ForEach-Object {

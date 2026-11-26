@@ -18,8 +18,9 @@ param(
 	[int]$Height = 1024,
 	# Leave out to get random seeds. The same seed and prompt give the same picture.
 	[long]$Seed = -1,
-	# A drawing or picture to start from (FLUX.2 klein only). The AI redraws it
-	# following -Prompt, keeping its shape and layout.
+	# Up to 3 reference pictures (FLUX.2 klein only), separated by | :
+	# -Reference "a.png|b.jpg". The AI uses them as a guide for shape, materials
+	# and details. With one drawing it redraws it, keeping its shape and layout.
 	[string]$Reference = "",
 	[string]$Server = "http://127.0.0.1:8188"
 )
@@ -84,14 +85,19 @@ Add-Content -Encoding utf8 $notes "$(Get-Date -Format 'yyyy-MM-dd HH:mm')  model
 Add-Content -Encoding utf8 $notes "Prompt: $Prompt"
 if ($Negative) { Add-Content -Encoding utf8 $notes "Negative: $Negative" }
 
-$refName = $null
-if ($Reference) {
+$refNames = @()
+$refPaths = @($Reference -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($refPaths.Count -gt 0) {
 	if ($Model -ne "flux2_klein") { Write-Host "-Reference only works with -Model flux2_klein." -ForegroundColor Red; exit 1 }
-	if (-not (Test-Path $Reference)) { Write-Host "Reference picture not found: $Reference" -ForegroundColor Red; exit 1 }
-	$Reference = (Resolve-Path $Reference).Path
-	$refName = (curl.exe -s -F "image=@$Reference" -F "overwrite=true" "$Server/upload/image" | ConvertFrom-Json).name
-	if (-not $refName) { Write-Host "ComfyUI didn't take the reference picture." -ForegroundColor Red; exit 1 }
-	Add-Content -Encoding utf8 $notes "Reference: $(Split-Path -Leaf $Reference)"
+	if ($refPaths.Count -gt 3) { Write-Host "At most 3 reference pictures." -ForegroundColor Red; exit 1 }
+	foreach ($r in $refPaths) {
+		if (-not (Test-Path $r)) { Write-Host "Reference picture not found: $r" -ForegroundColor Red; exit 1 }
+		$r = (Resolve-Path $r).Path
+		$up = (curl.exe -s -F "image=@$r" -F "overwrite=true" "$Server/upload/image" | ConvertFrom-Json).name
+		if (-not $up) { Write-Host "ComfyUI didn't take the reference picture $r." -ForegroundColor Red; exit 1 }
+		$refNames += $up
+		Add-Content -Encoding utf8 $notes "Reference: $(Split-Path -Leaf $r)"
+	}
 }
 
 $random = New-Object System.Random
@@ -119,18 +125,23 @@ for ($i = 0; $i -lt $Count; $i++) {
 		if ($inputs.height -is [int]) { $inputs.height = $Height }
 	}
 	$workflow.save.inputs.filename_prefix = "propmaker/$Name"
-	if ($refName) {
-		# Feed the reference picture to FLUX.2 klein as a "reference latent".
-		$extra = @{
-			ref_load = @{ class_type = "LoadImage"; inputs = @{ image = $refName } }
-			ref_scale = @{ class_type = "ImageScaleToTotalPixels"; inputs = @{ image = @("ref_load", 0); upscale_method = "lanczos"; megapixels = 1.0; resolution_steps = 1 } }
-			ref_encode = @{ class_type = "VAEEncode"; inputs = @{ pixels = @("ref_scale", 0); vae = @("loader_vae", 0) } }
-			ref_pos = @{ class_type = "ReferenceLatent"; inputs = @{ conditioning = @("prompt", 0); latent = @("ref_encode", 0) } }
-			ref_neg = @{ class_type = "ReferenceLatent"; inputs = @{ conditioning = @("no_negative", 0); latent = @("ref_encode", 0) } }
+	if ($refNames.Count -gt 0) {
+		# Feed each reference picture to FLUX.2 klein as a "reference latent",
+		# chained one after the other (picture 1, then 2, then 3).
+		$pos = "prompt"; $neg = "no_negative"
+		for ($r = 0; $r -lt $refNames.Count; $r++) {
+			$extra = [ordered]@{
+				"ref_load_$r" = @{ class_type = "LoadImage"; inputs = @{ image = $refNames[$r] } }
+				"ref_scale_$r" = @{ class_type = "ImageScaleToTotalPixels"; inputs = @{ image = @("ref_load_$r", 0); upscale_method = "lanczos"; megapixels = 1.0; resolution_steps = 1 } }
+				"ref_encode_$r" = @{ class_type = "VAEEncode"; inputs = @{ pixels = @("ref_scale_$r", 0); vae = @("loader_vae", 0) } }
+				"ref_pos_$r" = @{ class_type = "ReferenceLatent"; inputs = @{ conditioning = @($pos, 0); latent = @("ref_encode_$r", 0) } }
+				"ref_neg_$r" = @{ class_type = "ReferenceLatent"; inputs = @{ conditioning = @($neg, 0); latent = @("ref_encode_$r", 0) } }
+			}
+			foreach ($k in $extra.Keys) { $workflow | Add-Member -NotePropertyName $k -NotePropertyValue $extra[$k] }
+			$pos = "ref_pos_$r"; $neg = "ref_neg_$r"
 		}
-		foreach ($k in $extra.Keys) { $workflow | Add-Member -NotePropertyName $k -NotePropertyValue $extra[$k] }
-		$workflow.guider.inputs.positive = @("ref_pos", 0)
-		$workflow.guider.inputs.negative = @("ref_neg", 0)
+		$workflow.guider.inputs.positive = @($pos, 0)
+		$workflow.guider.inputs.negative = @($neg, 0)
 	}
 
 	$body = @{ prompt = $workflow; client_id = $clientId } | ConvertTo-Json -Depth 20
