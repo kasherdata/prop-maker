@@ -1,0 +1,4 @@
+# Your pictures and 3D models stay on your PC.
+generated/
+# Your own ComfyUI folder (asked on first start).
+comfyui_folder.txt

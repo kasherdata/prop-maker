@@ -1,0 +1,60 @@
+{
+	"loader_model": {
+		"class_type": "UNETLoader",
+		"inputs": { "unet_name": "flux-2-klein-4b.safetensors", "weight_dtype": "default" }
+	},
+	"loader_text": {
+		"class_type": "CLIPLoader",
+		"inputs": { "clip_name": "qwen_3_4b.safetensors", "type": "flux2", "device": "default" }
+	},
+	"loader_vae": {
+		"class_type": "VAELoader",
+		"inputs": { "vae_name": "flux2-vae.safetensors" }
+	},
+	"prompt": {
+		"class_type": "CLIPTextEncode",
+		"inputs": { "clip": ["loader_text", 0], "text": "FILLED IN BY generate_image.ps1" }
+	},
+	"no_negative": {
+		"class_type": "ConditioningZeroOut",
+		"inputs": { "conditioning": ["prompt", 0] }
+	},
+	"guider": {
+		"class_type": "CFGGuider",
+		"inputs": { "model": ["loader_model", 0], "positive": ["prompt", 0], "negative": ["no_negative", 0], "cfg": 1 }
+	},
+	"canvas": {
+		"class_type": "EmptyFlux2LatentImage",
+		"inputs": { "width": 1024, "height": 1024, "batch_size": 1 }
+	},
+	"schedule": {
+		"class_type": "Flux2Scheduler",
+		"inputs": { "steps": 4, "width": 1024, "height": 1024 }
+	},
+	"sampler_kind": {
+		"class_type": "KSamplerSelect",
+		"inputs": { "sampler_name": "euler" }
+	},
+	"noise": {
+		"class_type": "RandomNoise",
+		"inputs": { "noise_seed": 0 }
+	},
+	"sampler": {
+		"class_type": "SamplerCustomAdvanced",
+		"inputs": {
+			"noise": ["noise", 0],
+			"guider": ["guider", 0],
+			"sampler": ["sampler_kind", 0],
+			"sigmas": ["schedule", 0],
+			"latent_image": ["canvas", 0]
+		}
+	},
+	"decode": {
+		"class_type": "VAEDecodeTiled",
+		"inputs": { "samples": ["sampler", 0], "vae": ["loader_vae", 0], "tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8 }
+	},
+	"save": {
+		"class_type": "SaveImage",
+		"inputs": { "images": ["decode", 0], "filename_prefix": "FILLED IN BY generate_image.ps1" }
+	}
+}

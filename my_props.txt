@@ -1,0 +1,7 @@
+# Your list of props for the "From my list" tab. One prop per line:
+#   name | what it is
+# The name uses small letters, numbers and _ only. Lines starting with # are notes.
+# A prop leaves the list once its 3D model is made.
+clay_water_jar | a round clay water jar with two small handles
+wooden_stool | a simple three-legged wooden stool
+brass_oil_lamp | a small brass oil lamp with a curved handle

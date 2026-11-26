@@ -1,0 +1,53 @@
+{
+	"loader_model": {
+		"class_type": "UNETLoader",
+		"inputs": { "unet_name": "z_image_turbo_bf16.safetensors", "weight_dtype": "default" }
+	},
+	"loader_text": {
+		"class_type": "CLIPLoader",
+		"inputs": { "clip_name": "qwen_3_4b.safetensors", "type": "lumina2", "device": "default" }
+	},
+	"loader_vae": {
+		"class_type": "VAELoader",
+		"inputs": { "vae_name": "ae.safetensors" }
+	},
+	"model_shift": {
+		"class_type": "ModelSamplingAuraFlow",
+		"inputs": { "model": ["loader_model", 0], "shift": 3 }
+	},
+	"prompt": {
+		"class_type": "CLIPTextEncode",
+		"inputs": { "clip": ["loader_text", 0], "text": "FILLED IN BY generate_image.ps1" }
+	},
+	"no_negative": {
+		"class_type": "ConditioningZeroOut",
+		"inputs": { "conditioning": ["prompt", 0] }
+	},
+	"canvas": {
+		"class_type": "EmptySD3LatentImage",
+		"inputs": { "width": 1024, "height": 1024, "batch_size": 1 }
+	},
+	"sampler": {
+		"class_type": "KSampler",
+		"inputs": {
+			"model": ["model_shift", 0],
+			"positive": ["prompt", 0],
+			"negative": ["no_negative", 0],
+			"latent_image": ["canvas", 0],
+			"seed": 0,
+			"steps": 8,
+			"cfg": 1,
+			"sampler_name": "res_multistep",
+			"scheduler": "simple",
+			"denoise": 1
+		}
+	},
+	"decode": {
+		"class_type": "VAEDecodeTiled",
+		"inputs": { "samples": ["sampler", 0], "vae": ["loader_vae", 0], "tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8 }
+	},
+	"save": {
+		"class_type": "SaveImage",
+		"inputs": { "images": ["decode", 0], "filename_prefix": "FILLED IN BY generate_image.ps1" }
+	}
+}

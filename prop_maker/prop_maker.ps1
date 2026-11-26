@@ -1,0 +1,439 @@
+## Prop Maker: a small Windows program for making game props with local AI.
+## Start it by double-clicking PropMaker.bat. See README.md.
+## It only runs the scripts next to it (generate_image.ps1, make_3d.ps1), one job at
+## a time, so the graphics card never runs two jobs at once. If Blender is
+## installed, it draws a preview picture of each 3D model (render_preview.py), and
+## double-clicking a 3D model in the gallery opens it in Blender.
+
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$here = $PSScriptRoot
+$art = Split-Path -Parent $here
+$gen = Join-Path $art "generated"
+$jobLogs = Join-Path $gen "prop_maker_jobs"
+New-Item -ItemType Directory -Force $gen, $jobLogs | Out-Null
+$blender = Get-ChildItem "$env:ProgramFiles\Blender Foundation" -Recurse -Filter blender.exe -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+
+## Where ComfyUI is: asked once, then saved in comfyui_folder.txt (delete that
+## file to choose again). The scripts read the same file.
+$comfyFile = Join-Path $art "comfyui_folder.txt"
+function Test-ComfyDir($d) { return $d -and (Test-Path (Join-Path $d "python_embeded\python.exe")) }
+$comfyDir = $env:COMFYUI_DIR
+if (-not $comfyDir -and (Test-Path $comfyFile)) { $comfyDir = (Get-Content -Raw $comfyFile).Trim() }
+if (-not (Test-ComfyDir $comfyDir)) {
+	[void][Windows.Forms.MessageBox]::Show("Please show Prop Maker where ComfyUI is: pick the folder named ComfyUI_windows_portable (the one with run_amd_gpu.bat or run_nvidia_gpu.bat in it). See README.md.", "Prop Maker")
+	$dlg = New-Object Windows.Forms.FolderBrowserDialog
+	$dlg.Description = "Pick your ComfyUI_windows_portable folder"
+	if ($dlg.ShowDialog() -eq "OK" -and (Test-ComfyDir $dlg.SelectedPath)) {
+		$comfyDir = $dlg.SelectedPath
+		Set-Content -Encoding utf8 $comfyFile $comfyDir
+	} else {
+		[void][Windows.Forms.MessageBox]::Show("That folder has no python_embeded\python.exe, so it isn't the portable ComfyUI. Prop Maker can still use a ComfyUI you start yourself (at http://127.0.0.1:8188).", "Prop Maker")
+		$comfyDir = $null
+	}
+}
+
+## The model files each choice needs, and which ComfyUI models\ folder holds them
+## (README.md has the download links). Checked before a job starts.
+$modelFiles = @{
+	flux2_klein   = @("diffusion_models\flux-2-klein-4b.safetensors", "text_encoders\qwen_3_4b.safetensors", "vae\flux2-vae.safetensors")
+	krea2_turbo   = @("diffusion_models\krea2_turbo_fp8_scaled.safetensors", "text_encoders\qwen3vl_4b_fp8_scaled.safetensors", "vae\qwen_image_vae.safetensors")
+	z_image_turbo = @("diffusion_models\z_image_turbo_bf16.safetensors", "text_encoders\qwen_3_4b.safetensors", "vae\ae.safetensors")
+	z_image       = @("diffusion_models\z_image_bf16.safetensors", "text_encoders\qwen_3_4b.safetensors", "vae\ae.safetensors")
+	"3d"          = @("background_removal\birefnet.safetensors", "geometry_estimation\moge_2_vitl_normal_fp16.safetensors", "clip_vision\dino_v3_L_naf_fp32.safetensors",
+		"diffusion_models\pixal3d_int8_convrot.safetensors", "diffusion_models\trellis_2_int8_convrot.safetensors", "vae\trellis_2_shape_vae_bf16.safetensors", "vae\trellis_2_texture_vae_bf16.safetensors")
+}
+function Get-MissingFiles([string[]]$kinds) {
+	if (-not $comfyDir) { return @() }  # a ComfyUI started by hand may keep its models elsewhere
+	$models = Join-Path $comfyDir "ComfyUI\models"
+	@($kinds | ForEach-Object { $modelFiles[$_] } | Select-Object -Unique | Where-Object { -not (Test-Path (Join-Path $models $_)) })
+}
+if ($comfyDir) { $env:COMFYUI_DIR = $comfyDir }
+
+$house = "Product photo of a single {0}. The whole object fully in frame and centered, straight-on side view at eye level, standing upright on the ground, plain light grey studio background, soft even lighting, nothing else in the picture"
+$conceptWording = "Turn this drawing into a {0}. Keep the drawing's shape, pose and proportions. The whole object fully in frame and centered, plain light grey studio background, soft even lighting"
+
+# ---------- Jobs (one at a time) ----------
+$script:jobs = New-Object System.Collections.ArrayList
+$script:running = $null
+$script:nextId = 1
+
+function Add-Job($title, $file, [string[]]$arguments, $then3d) {
+	$job = [pscustomobject]@{
+		id = $script:nextId; title = $title; file = $file; arguments = $arguments; then3d = $then3d
+		status = "waiting"; log = (Join-Path $jobLogs "job_$(Get-Date -Format yyyyMMdd_HHmmss)_$($script:nextId).txt"); process = $null
+	}
+	$script:nextId++
+	[void]$script:jobs.Add($job)
+}
+
+function Start-NextJob {
+	if ($script:running) {
+		if (-not $script:running.process.HasExited) { return }
+		$done = $script:running
+		$script:running = $null
+		$done.status = if ($done.process.ExitCode -eq 0) { "done" } else { "failed" }
+		if ($done.status -eq "done" -and $done.then3d) {
+			# "Then make 3D": use the newest picture the job made.
+			$pic = Get-ChildItem (Join-Path $gen $done.then3d.name) -Filter "*.png" -ErrorAction SilentlyContinue |
+				Where-Object { $_.Name -notlike "*_preview.png" } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+			if ($pic) { Add-3DJob $done.then3d.name $pic.FullName $done.then3d.trellis }
+		}
+		if ($done.status -eq "done" -and $done.file -eq "make_3d.ps1" -and $blender) {
+			$name = $done.arguments[1]
+			$glb = Join-Path $gen "$name\${name}_3d.glb"
+			Add-Job "Preview $name" "blender" @("-b", "--python", (Join-Path $here "render_preview.py"), "--", $glb, ($glb -replace '\.glb$', '_preview.png')) $null
+		}
+	}
+	$next = $script:jobs | Where-Object { $_.status -eq "waiting" } | Select-Object -First 1
+	if (-not $next) { return }
+	if ($next.file -eq "blender") {
+		$exe = $blender; $argList = ($next.arguments | ForEach-Object { "`"$_`"" }) -join " "
+		$next.process = Start-Process $exe -ArgumentList $argList -WindowStyle Hidden -PassThru -RedirectStandardOutput $next.log
+	} else {
+		# Option names (-Name) stay bare; values are quoted. The output goes to the job's log.
+		$argText = ($next.arguments | ForEach-Object { if ($_ -match '^-[A-Za-z0-9]+$') { $_ } else { "'" + ($_ -replace "'", "''") + "'" } }) -join " "
+		$cmd = "& '$(Join-Path $art $next.file)' $argText *> '$($next.log)'; exit `$LASTEXITCODE"
+		$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+		$next.process = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+	}
+	[void]$next.process.Handle  # keeps the exit code readable later
+	$next.status = "running"
+	$script:running = $next
+}
+
+function Add-3DJob($name, $picture, $trellis) {
+	$a = @("-Name", $name, "-Picture", $picture)
+	if ($trellis) { $a += "-Trellis2" }
+	Add-Job "3D model $name" "make_3d.ps1" $a $null
+}
+
+## The "From my list" tab shows the props in my_props.txt (one per line:
+## name | what it is). Props whose 3D model is already made are left out, so
+## finished ones disappear the next time Prop Maker opens.
+$listFile = Join-Path $art "my_props.txt"
+function Read-Assets {
+	if (-not (Test-Path $listFile)) { return }
+	foreach ($line in Get-Content -Encoding utf8 $listFile) {
+		$t = $line.Trim()
+		if (-not $t -or $t.StartsWith("#")) { continue }
+		$p = @($t.Split("|") | ForEach-Object { $_.Trim() })
+		if ($p.Count -lt 2 -or $p[0] -notmatch '^[a-z0-9_]+$') { continue }
+		$name = $p[0]; $what = $p[1..($p.Count - 1)] -join " | "
+		if (Test-Path (Join-Path $gen "$name\${name}_3d.glb")) { continue }
+		[pscustomobject]@{ Name = $name; What = $what }
+	}
+}
+
+# ---------- Small helpers for building the window ----------
+function New-Control($type, $props) {
+	$c = New-Object "System.Windows.Forms.$type"
+	foreach ($k in $props.Keys) { $c.$k = $props[$k] }
+	return $c
+}
+function Read-Image($path) {
+	# Load without locking the file (so scripts can still overwrite it).
+	$bytes = [IO.File]::ReadAllBytes($path)
+	return [Drawing.Image]::FromStream((New-Object IO.MemoryStream(, $bytes)))
+}
+function New-Thumb($path, $size, $label) {
+	$bmp = New-Object Drawing.Bitmap $size, $size
+	$g = [Drawing.Graphics]::FromImage($bmp)
+	$g.Clear([Drawing.Color]::FromArgb(200, 200, 200))
+	$g.InterpolationMode = "HighQualityBicubic"
+	if ($path -and (Test-Path $path)) {
+		# A picture that is still being saved can't be read yet: draw it next time.
+		try { $img = Read-Image $path } catch { $img = $null; $script:thumbFailed = $true }
+		if ($img) {
+			$scale = [Math]::Min($size / $img.Width, $size / $img.Height)
+			$w = [int]($img.Width * $scale); $h = [int]($img.Height * $scale)
+			$g.DrawImage($img, [int](($size - $w) / 2), [int](($size - $h) / 2), $w, $h)
+			$img.Dispose()
+		}
+	}
+	if ($label) {
+		$g.FillRectangle((New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(200, 40, 40, 40))), 0, 0, 34, 18)
+		$g.DrawString($label, (New-Object Drawing.Font("Segoe UI", [single]8, [Drawing.FontStyle]::Bold)), [Drawing.Brushes]::Gold, 3, 2)
+	}
+	$g.Dispose()
+	return $bmp
+}
+
+# ---------- The window ----------
+$form = New-Control Form @{ Text = "Prop Maker"; Width = 1300; Height = 900; StartPosition = "CenterScreen"; Font = (New-Object Drawing.Font("Segoe UI", [single]9.5)) }
+$split = New-Control SplitContainer @{ Dock = "Fill"; Orientation = "Horizontal"; SplitterDistance = 330 }
+$form.Controls.Add($split)
+$top = New-Control SplitContainer @{ Dock = "Fill"; SplitterDistance = 820 }
+$split.Panel1.Controls.Add($top)
+
+# Left top: the four ways to make props, then shared options.
+$tabs = New-Control TabControl @{ Left = 8; Top = 8; Width = 800; Height = 230; Anchor = "Top,Left,Right" }
+$top.Panel1.Controls.Add($tabs)
+
+$tList = New-Control TabPage @{ Text = "From my list" }
+$assetBox = New-Control CheckedListBox @{ Left = 6; Top = 6; Width = 670; Height = 185; CheckOnClick = $true; Anchor = "Top,Left,Right,Bottom" }
+function Update-List {
+	$script:assets = @(Read-Assets)
+	$assetBox.Items.Clear()
+	foreach ($a in $script:assets) { [void]$assetBox.Items.Add("$($a.Name)  -  $($a.What)") }
+}
+Update-List
+$btnAll = New-Control Button @{ Text = "Tick all"; Left = 684; Top = 6; Width = 100; Anchor = "Top,Right" }
+$btnNone = New-Control Button @{ Text = "Untick all"; Left = 684; Top = 40; Width = 100; Anchor = "Top,Right" }
+$btnEdit = New-Control Button @{ Text = "Edit my list"; Left = 684; Top = 90; Width = 100; Anchor = "Top,Right" }
+$btnReload = New-Control Button @{ Text = "Reload list"; Left = 684; Top = 124; Width = 100; Anchor = "Top,Right" }
+$btnAll.Add_Click({ for ($i = 0; $i -lt $assetBox.Items.Count; $i++) { $assetBox.SetItemChecked($i, $true) } })
+$btnNone.Add_Click({ for ($i = 0; $i -lt $assetBox.Items.Count; $i++) { $assetBox.SetItemChecked($i, $false) } })
+$btnEdit.Add_Click({
+	if (-not (Test-Path $listFile)) { Set-Content -Encoding utf8 $listFile "# One prop per line:  name | what it is" }
+	Start-Process notepad $listFile
+})
+$btnReload.Add_Click({ Update-List })
+$tList.Controls.AddRange(@($assetBox, $btnAll, $btnNone, $btnEdit, $btnReload))
+
+## "Type a prompt": say what the prop is; the name fills itself in from the first
+## words (you can change it). A name that already has a folder gets _2, _3, ...
+## so an older prop's pictures and 3D model are never mixed up or overwritten.
+$tText = New-Control TabPage @{ Text = "Type a prompt" }
+$tText.Controls.Add((New-Control Label @{ Text = "What is the prop?"; Left = 6; Top = 10; AutoSize = $true }))
+$txtPrompt = New-Control TextBox @{ Left = 220; Top = 6; Width = 360; Height = 110; Multiline = $true; ScrollBars = "Vertical" }
+$tText.Controls.Add((New-Control Label @{ Text = "e.g. a clay water jar with two handles"; Left = 6; Top = 32; Width = 205; Height = 40; ForeColor = "Gray" }))
+$tText.Controls.Add((New-Control Label @{ Text = "Name (small letters, numbers, _):"; Left = 6; Top = 128; AutoSize = $true }))
+$txtName = New-Control TextBox @{ Left = 220; Top = 124; Width = 250 }
+$txtHouse = New-Control CheckBox @{ Text = "Add the prop wording (plain background, whole object, side view)"; Left = 6; Top = 156; AutoSize = $true; Checked = $true }
+$tText.Controls.AddRange(@($txtPrompt, $txtName, $txtHouse))
+# The prompt box follows the tab's width (anchoring alone stretched it past the edge).
+$tText.Add_Resize({ $txtPrompt.Width = [Math]::Max(200, $tText.ClientSize.Width - 226) })
+function Get-AutoName($text) {
+	$words = @(($text.ToLower() -replace '[^a-z0-9]+', ' ').Split(" ", [StringSplitOptions]::RemoveEmptyEntries) |
+		Where-Object { $_ -notin "a", "an", "the", "of", "with", "and" } | Select-Object -First 4)
+	$n = ($words -join "_")
+	if (-not $n) { return "" }
+	$base = $n; $i = 2
+	while (Test-Path (Join-Path $gen $n)) { $n = "${base}_$i"; $i++ }
+	return $n
+}
+$script:autoName = ""
+$txtPrompt.Add_TextChanged({
+	# Only fill the name while you haven't typed your own.
+	if ($txtName.Text -eq $script:autoName) { $script:autoName = Get-AutoName $txtPrompt.Text; $txtName.Text = $script:autoName }
+})
+
+$tDraw = New-Control TabPage @{ Text = "From my drawing" }
+$drawPic = New-Control PictureBox @{ Left = 6; Top = 6; Width = 180; Height = 185; SizeMode = "Zoom"; BorderStyle = "FixedSingle" }
+$btnDraw = New-Control Button @{ Text = "Choose drawing..."; Left = 200; Top = 6; Width = 150 }
+$drawPath = New-Control Label @{ Left = 360; Top = 10; AutoSize = $true; Text = "No drawing chosen" }
+$tDraw.Controls.Add((New-Control Label @{ Text = "Name:"; Left = 200; Top = 48; AutoSize = $true }))
+$drawName = New-Control TextBox @{ Left = 330; Top = 44; Width = 250 }
+$tDraw.Controls.Add((New-Control Label @{ Text = "What is it, how should it look?"; Left = 200; Top = 80; AutoSize = $true }))
+$drawPrompt = New-Control TextBox @{ Left = 200; Top = 102; Width = 580; Height = 85; Multiline = $true; Anchor = "Top,Left,Right" }
+$btnDraw.Add_Click({
+	$dlg = New-Control OpenFileDialog @{ Filter = "Pictures|*.png;*.jpg;*.jpeg;*.webp"; InitialDirectory = [Environment]::GetFolderPath("MyPictures") }
+	if ($dlg.ShowDialog() -eq "OK") { $drawPath.Text = $dlg.FileName; $drawPic.Image = Read-Image $dlg.FileName }
+})
+$tDraw.Controls.AddRange(@($drawPic, $btnDraw, $drawPath, $drawName, $drawPrompt))
+
+$t3d = New-Control TabPage @{ Text = "Picture -> 3D" }
+$t3d.Controls.Add((New-Control Label @{ Text = "Double-click a picture in the gallery below and press ""Use this picture for 3D"", or:"; Left = 6; Top = 10; AutoSize = $true }))
+$btnPick = New-Control Button @{ Text = "Choose a picture file..."; Left = 6; Top = 36; Width = 180 }
+$pickPic = New-Control PictureBox @{ Left = 600; Top = 6; Width = 185; Height = 185; SizeMode = "Zoom"; BorderStyle = "FixedSingle"; Anchor = "Top,Right" }
+$pickLabel = New-Control Label @{ Left = 6; Top = 72; Width = 580; Height = 40; Text = "No picture picked yet." }
+$t3d.Controls.Add((New-Control Label @{ Text = "Name for the 3D model:"; Left = 6; Top = 122; AutoSize = $true }))
+$pickName = New-Control TextBox @{ Left = 170; Top = 118; Width = 250 }
+$script:picked = $null
+function Set-Picked($path) {
+	$script:picked = $path
+	$pickLabel.Text = "Picked: $path"
+	$pickPic.Image = Read-Image $path
+	$pickName.Text = (Split-Path -Leaf (Split-Path -Parent $path)) -replace '_krea2$', ''
+	$tabs.SelectedTab = $t3d
+}
+$btnPick.Add_Click({
+	$dlg = New-Control OpenFileDialog @{ Filter = "Pictures|*.png;*.jpg;*.jpeg"; InitialDirectory = $gen }
+	if ($dlg.ShowDialog() -eq "OK") { Set-Picked $dlg.FileName }
+})
+$t3d.Controls.AddRange(@($btnPick, $pickPic, $pickLabel, $pickName))
+$tabs.TabPages.AddRange(@($tText, $tList, $tDraw, $t3d))
+
+# Shared options under the tabs.
+$opt = New-Control FlowLayoutPanel @{ Left = 8; Top = 244; Width = 800; Height = 70; Anchor = "Top,Left,Right" }
+$opt.Controls.Add((New-Control Label @{ Text = "Picture AI:"; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding 0, 6, 0, 0) }))
+$cmbModel = New-Control ComboBox @{ DropDownStyle = "DropDownList"; Width = 130 }
+[void]$cmbModel.Items.AddRange(@("flux2_klein", "krea2_turbo", "z_image_turbo", "z_image")); $cmbModel.SelectedIndex = 0
+$opt.Controls.Add($cmbModel)
+$opt.Controls.Add((New-Control Label @{ Text = "Pictures:"; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding 10, 6, 0, 0) }))
+$numCount = New-Control NumericUpDown @{ Minimum = 1; Maximum = 8; Value = 4; Width = 50 }
+$opt.Controls.Add($numCount)
+$chk3d = New-Control CheckBox @{ Text = "Then make a 3D model (~10 min)"; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding 10, 4, 0, 0) }
+$chkTrellis = New-Control CheckBox @{ Text = "Use TRELLIS.2 for 3D (default Pixal3D)"; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding 10, 4, 0, 0) }
+$btnStart = New-Control Button @{ Text = "Start"; Width = 100; Height = 30; Font = (New-Object Drawing.Font("Segoe UI", [single]10, [Drawing.FontStyle]::Bold)) }
+$lblErr = New-Control Label @{ AutoSize = $true; ForeColor = "Firebrick"; Margin = (New-Object Windows.Forms.Padding 10, 8, 0, 0) }
+$opt.Controls.AddRange(@($chk3d, $chkTrellis, $btnStart, $lblErr))
+$top.Panel1.Controls.Add($opt)
+$tabs.Add_SelectedIndexChanged({
+	$cmbModel.Enabled = $tabs.SelectedTab -ne $tDraw -and $tabs.SelectedTab -ne $t3d
+	if ($tabs.SelectedTab -eq $tDraw) { $cmbModel.SelectedItem = "flux2_klein" }
+})
+
+# Right top: jobs.
+$jobsList = New-Control ListView @{ Dock = "Fill"; View = "Details"; FullRowSelect = $true }
+[void]$jobsList.Columns.Add("Job", 160); [void]$jobsList.Columns.Add("Status", 65); [void]$jobsList.Columns.Add("Last message", 210)
+$btnCancel = New-Control Button @{ Text = "Cancel waiting jobs"; Dock = "Bottom"; Height = 30 }
+$btnCancel.Add_Click({ foreach ($j in $script:jobs) { if ($j.status -eq "waiting") { $j.status = "cancelled" } } })
+$jobsList.Add_DoubleClick({ $j = $script:jobs | Where-Object { $_.id -eq $jobsList.SelectedItems[0].Tag }; if ($j -and (Test-Path $j.log)) { Start-Process notepad $j.log } })
+$top.Panel2.Controls.AddRange(@($jobsList, $btnCancel))
+$top.Panel2.Controls.Add((New-Control Label @{ Text = "Jobs (one at a time; double-click one to see its log)"; Dock = "Top"; Height = 22 }))
+
+# Bottom: gallery.
+$images = New-Object Windows.Forms.ImageList
+$images.ImageSize = New-Object Drawing.Size 128, 128
+$images.ColorDepth = "Depth32Bit"
+$gallery = New-Control ListView @{ Dock = "Fill"; View = "LargeIcon"; LargeImageList = $images; MultiSelect = $false }
+$split.Panel2.Controls.Add($gallery)
+$split.Panel2.Controls.Add((New-Control Label @{ Text = "Gallery (newest first). Double-click a picture to see it full size; double-click a 3D model to open it in Blender."; Dock = "Top"; Height = 22 }))
+
+$script:gallerySig = ""
+function Update-Gallery {
+	$folders = Get-ChildItem $gen -Directory | Where-Object { $_.Name -ne "prop_maker_jobs" } | Sort-Object LastWriteTime -Descending
+	$files = foreach ($f in $folders) {
+		Get-ChildItem $f.FullName -File | Where-Object { $_.Extension -in ".png", ".jpg", ".glb" -and $_.Name -notlike "*_preview.png" } | Sort-Object LastWriteTime -Descending
+	}
+	$sig = ($files | ForEach-Object { "$($_.FullName)|$($_.LastWriteTime.Ticks)" }) -join ";"
+	foreach ($f in $files | Where-Object { $_.Extension -eq ".glb" }) {
+		$p = $f.FullName -replace '\.glb$', '_preview.png'
+		if (Test-Path $p) { $sig += ";$p" }
+	}
+	if ($sig -eq $script:gallerySig) { return }
+	$script:gallerySig = $sig
+	$gallery.BeginUpdate()
+	$gallery.Items.Clear(); $gallery.Groups.Clear(); $images.Images.Clear()
+	foreach ($f in $folders) {
+		$mine = @($files | Where-Object { $_.DirectoryName -eq $f.FullName })
+		if (-not $mine) { continue }
+		$group = $gallery.Groups.Add($f.Name, $f.Name)
+		foreach ($file in $mine) {
+			if ($file.Extension -eq ".glb") { $thumb = New-Thumb ($file.FullName -replace '\.glb$', '_preview.png') 128 "3D" }
+			else { $thumb = New-Thumb $file.FullName 128 $null }
+			$images.Images.Add($thumb)
+			$item = [Windows.Forms.ListViewItem]::new([string]$file.Name, [int]($images.Images.Count - 1))
+			$item.Group = $group; $item.Tag = $file.FullName
+			[void]$gallery.Items.Add($item)
+		}
+	}
+	$gallery.EndUpdate()
+	if ($script:thumbFailed) { $script:thumbFailed = $false; $script:gallerySig = "" }  # try again on the next tick
+}
+
+function Show-Big($path) {
+	$script:bigPath = $path
+	$script:bigForm = $v = New-Control Form @{ Text = (Split-Path -Leaf $path); Width = 1000; Height = 1000; StartPosition = "CenterParent"; KeyPreview = $true }
+	$pb = New-Control PictureBox @{ Dock = "Fill"; SizeMode = "Zoom"; Image = (Read-Image $path); BackColor = "Gray" }
+	$bar = New-Control FlowLayoutPanel @{ Dock = "Bottom"; Height = 40 }
+	$use = New-Control Button @{ Text = "Use this picture for 3D"; Width = 180; Height = 30 }
+	$use.Add_Click({ Set-Picked $script:bigPath; $script:bigForm.Close() })
+	$close = New-Control Button @{ Text = "Close"; Width = 90; Height = 30 }
+	$close.Add_Click({ $script:bigForm.Close() })
+	$v.Add_KeyDown({ if ($_.KeyCode -eq "Escape") { $script:bigForm.Close() } })
+	$bar.Controls.AddRange(@($use, $close))
+	$v.Controls.AddRange(@($pb, $bar))
+	[void]$v.ShowDialog($form)
+}
+
+function Open-InBlender($glb) {
+	if (-not $blender) { [Windows.Forms.MessageBox]::Show("Blender wasn't found in Program Files.") | Out-Null; return }
+	$path = $glb -replace '\\', '/'
+	$code = "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.import_scene.gltf(filepath='$path')"
+	Start-Process $blender -ArgumentList "--python-expr", "`"$code`""
+}
+
+$gallery.Add_DoubleClick({
+	$p = $gallery.SelectedItems[0].Tag
+	if ($p -like "*.glb") { Open-InBlender $p } else { Show-Big $p }
+})
+
+# ---------- Start button ----------
+function Test-Name($n) { return $n -match '^[a-z0-9_]+$' }
+$btnStart.Add_Click({
+	$lblErr.Text = ""
+	$model = [string]$cmbModel.SelectedItem; $count = [string]$numCount.Value
+	$then = { param($n) if ($chk3d.Checked) { @{ name = $n; trellis = $chkTrellis.Checked } } else { $null } }
+	# Check the model files are downloaded before anything starts.
+	$kinds = @()
+	if ($tabs.SelectedTab -eq $tDraw) { $kinds += "flux2_klein" } elseif ($tabs.SelectedTab -ne $t3d) { $kinds += $model }
+	if ($chk3d.Checked -or $tabs.SelectedTab -eq $t3d) { $kinds += "3d" }
+	$missing = Get-MissingFiles $kinds
+	if ($missing.Count -gt 0) {
+		$lblErr.Text = "Missing model file(s), see README.md:"
+		[void][Windows.Forms.MessageBox]::Show("These files aren't in ComfyUI's models folder yet:`n`n" + ($missing -join "`n") + "`n`nREADME.md says where to download each one.", "Prop Maker")
+		return
+	}
+	switch ($tabs.SelectedIndex) {
+		1 {
+			if ($assetBox.CheckedIndices.Count -eq 0) { $lblErr.Text = "Tick at least one prop."; return }
+			foreach ($i in $assetBox.CheckedIndices) {
+				$a = $script:assets[$i]
+				Add-Job "Pictures $($a.Name)" "generate_image.ps1" @("-Model", $model, "-Name", $a.Name, "-Prompt", ($house -f $a.What), "-Count", $count) (& $then $a.Name)
+			}
+		}
+		0 {
+			$n = $txtName.Text.Trim(); $p = ($txtPrompt.Text -replace '\s+', ' ').Trim()
+			if (-not (Test-Name $n)) { $lblErr.Text = "Name: small letters, numbers and _ only."; return }
+			if (-not $p) { $lblErr.Text = "Say what it is."; return }
+			if ($txtHouse.Checked) { $p = $house -f $p }
+			Add-Job "Pictures $n" "generate_image.ps1" @("-Model", $model, "-Name", $n, "-Prompt", $p, "-Count", $count) (& $then $n)
+		}
+		2 {
+			$n = $drawName.Text.Trim(); $p = $drawPrompt.Text.Trim()
+			if (-not (Test-Path $drawPath.Text)) { $lblErr.Text = "Choose your drawing first."; return }
+			if (-not (Test-Name $n)) { $lblErr.Text = "Name: small letters, numbers and _ only."; return }
+			if (-not $p) { $lblErr.Text = "Say what it is."; return }
+			Add-Job "From drawing $n" "generate_image.ps1" @("-Model", "flux2_klein", "-Name", $n, "-Prompt", ($conceptWording -f $p), "-Count", $count, "-Reference", $drawPath.Text) (& $then $n)
+		}
+		3 {
+			$n = $pickName.Text.Trim()
+			if (-not $script:picked) { $lblErr.Text = "Pick a picture first."; return }
+			if (-not (Test-Name $n)) { $lblErr.Text = "Name: small letters, numbers and _ only."; return }
+			Add-3DJob $n $script:picked $chkTrellis.Checked
+		}
+	}
+	Start-NextJob
+	Update-Jobs
+})
+
+function Update-Jobs {
+	$jobsList.BeginUpdate()
+	$jobsList.Items.Clear()
+	foreach ($j in ($script:jobs | Select-Object -Last 40)) {
+		$last = if (Test-Path $j.log) { Get-Content $j.log -Tail 1 -ErrorAction SilentlyContinue } else { "" }
+		$item = New-Object Windows.Forms.ListViewItem($j.title)
+		[void]$item.SubItems.Add($j.status); [void]$item.SubItems.Add("$last".Trim())
+		$item.ForeColor = switch ($j.status) { "running" { "DarkOrange" } "done" { "ForestGreen" } "failed" { "Firebrick" } default { "Gray" } }
+		$item.Tag = $j.id
+		[void]$jobsList.Items.Insert(0, $item)
+	}
+	$jobsList.EndUpdate()
+}
+
+$timer = New-Control Timer @{ Interval = 2000 }
+$timer.Add_Tick({
+	try { Start-NextJob; Update-Jobs; Update-Gallery } catch { $lblErr.Text = "$_" }
+})
+$form.Add_Shown({
+	$split.SplitterDistance = 330
+	$top.SplitterDistance = [Math]::Max(300, $top.Width - 460)
+	# 3D models made before the Prop Maker existed get a preview picture too.
+	if ($blender) {
+		Get-ChildItem $gen -Recurse -Filter "*.glb" | Where-Object { -not (Test-Path ($_.FullName -replace '\.glb$', '_preview.png')) } | ForEach-Object {
+			Add-Job "Preview $($_.BaseName)" "blender" @("-b", "--python", (Join-Path $here "render_preview.py"), "--", $_.FullName, ($_.FullName -replace '\.glb$', '_preview.png')) $null
+		}
+	}
+	Update-Gallery; $timer.Start()
+})
+$form.Add_FormClosing({
+	if ($script:running -or ($script:jobs | Where-Object { $_.status -eq "waiting" })) {
+		$answer = [Windows.Forms.MessageBox]::Show("Jobs are still going. Close anyway? (The running job finishes; waiting jobs are dropped.)", "Prop Maker", "YesNo")
+		if ($answer -ne "Yes") { $_.Cancel = $true }
+	}
+})
+[void]$form.ShowDialog()
